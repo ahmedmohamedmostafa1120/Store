@@ -296,6 +296,10 @@ export const mockApi: StoreApi = {
     await delay(100);
     writeCart([]);
   },
+  async mergeCart() {
+    // One browser-local cart in demo mode: nothing to merge.
+    return cartView(readCart());
+  },
 
   async register(email, password) {
     await delay();
@@ -340,9 +344,14 @@ export const mockApi: StoreApi = {
 
     const lines = input.items ?? readCart().map((l) => ({ variantId: l.variantId, quantity: l.quantity }));
     if (!lines.length) throw new ApiError(400, 'CART_EMPTY', 'Your cart is empty');
+    // Same 409 shape as the backend: every short line in details.items.
+    const problems = lines.flatMap((l) => {
+      const { v } = findVariant(l.variantId);
+      return v.availableQuantity < l.quantity ? [{ variantId: v.id, requested: l.quantity, available: v.availableQuantity, reason: 'insufficient_stock' as const }] : [];
+    });
+    if (problems.length) throw new ApiError(409, 'INSUFFICIENT_STOCK', 'Some items are no longer available in the requested quantity', { items: problems });
     const items = lines.map((l) => {
       const { p, v } = findVariant(l.variantId);
-      if (v.availableQuantity < l.quantity) throw new ApiError(409, 'INSUFFICIENT_STOCK', `${p.title} in US ${v.sizeUs} just sold out`);
       return { id: uuid(), productId: p.id, variantId: v.id, productTitle: p.title, sku: p.sku, sizeUs: v.sizeUs, quantity: l.quantity, unitPriceCents: v.priceCents, lineTotalCents: v.priceCents * l.quantity };
     });
     const subtotal = items.reduce((s, i) => s + i.lineTotalCents, 0);

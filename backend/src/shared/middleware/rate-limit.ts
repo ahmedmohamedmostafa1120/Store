@@ -5,8 +5,8 @@ import type { Result } from 'ioredis';
 import { redis } from '../redis.js';
 
 /**
- * Redis-backed fixed-window rate limiter with one shared bucket per tier, so e.g. all
- * `/auth/*` routes draw from the same 5/min allowance for an IP. Counters live in Redis,
+ * Redis-backed fixed-window rate limiter with one shared bucket per tier, so e.g. login and
+ * register draw from the same 5/min allowance for an IP. Counters live in Redis,
  * so limits hold across multiple API instances.
  */
 export type RateLimitTier = {
@@ -18,7 +18,10 @@ export type RateLimitTier = {
 };
 
 export const rateLimitTiers = {
+  /** Credential endpoints (login, register): small, to slow down credential stuffing. */
   auth: { name: 'auth', max: env.RATE_LIMIT_AUTH_PER_MIN, windowMs: 60_000, keyBy: 'ip' },
+  /** Session upkeep (refresh, me, logout): separate bucket so silent refresh can't use up the login allowance. */
+  authSession: { name: 'auth-session', max: env.RATE_LIMIT_AUTH_SESSION_PER_MIN, windowMs: 60_000, keyBy: 'ip' },
   checkout: { name: 'checkout', max: env.RATE_LIMIT_ORDERS_PER_MIN, windowMs: 60_000, keyBy: 'user' },
   orders: { name: 'orders', max: env.RATE_LIMIT_ORDERS_PER_MIN, windowMs: 60_000, keyBy: 'user' },
   products: { name: 'products', max: env.RATE_LIMIT_PRODUCTS_PER_MIN, windowMs: 60_000, keyBy: 'ip' },

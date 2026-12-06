@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Outlet, ScrollRestoration, useLocation } from 'react-router';
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
+import { useSessionSync } from '@/features/account/auth';
 import { CartDrawer } from '@/features/cart/CartDrawer';
 import { WishlistDrawer } from '@/features/wishlist/WishlistDrawer';
 import { useUi } from '@/app/ui-state';
@@ -13,6 +14,7 @@ export function Layout() {
   const location = useLocation();
   const { close } = useUi();
   useEffect(() => close(), [location.pathname, close]);
+  useSessionSync();
 
   return (
     <div className="flex min-h-screen flex-col">

@@ -1,5 +1,4 @@
 import type {
-  ApiErrorBody,
   AuthResult,
   Cart,
   CatalogFacets,
@@ -31,6 +30,8 @@ export interface StoreApi {
   updateCartItem(itemId: string, quantity: number): Promise<Cart>;
   removeCartItem(itemId: string): Promise<Cart>;
   clearCart(): Promise<void>;
+  /** Fold the guest cart into the signed-in user's cart (POST /api/cart/merge). Idempotent. */
+  mergeCart(): Promise<Cart>;
 
   register(email: string, password: string): Promise<AuthResult>;
   login(email: string, password: string): Promise<AuthResult>;
@@ -44,22 +45,4 @@ export interface StoreApi {
   cancelOrder(id: string): Promise<Order>;
 }
 
-export class ApiError extends Error {
-  constructor(
-    public status: number,
-    public code: string,
-    message: string,
-    public details?: unknown,
-    public requestId?: string,
-  ) {
-    super(message);
-    this.name = 'ApiError';
-  }
-
-  static fromBody(status: number, body: Partial<ApiErrorBody> | null): ApiError {
-    return new ApiError(status, body?.code ?? 'HTTP_ERROR', body?.message ?? `Request failed (${status})`, body?.details, body?.requestId);
-  }
-}
-
-/** True when the request never reached the server (offline, CORS, DNS, refused). */
-export const isNetworkError = (e: unknown) => e instanceof TypeError || (e instanceof DOMException && e.name === 'AbortError');
+export { ApiError, isNetworkError } from './api-client';

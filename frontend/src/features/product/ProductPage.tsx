@@ -1,4 +1,5 @@
 import { Bookmark, PackageCheck, RotateCcw, ShieldCheck, Truck } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useUi } from '@/app/ui-state';
@@ -11,13 +12,15 @@ import { Price } from '@/components/ui/Price';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { useSavedSizes, useSizeSystem } from '@/features/account/preferences';
 import { useAddToCart } from '@/features/cart/cart';
+import { isStockConflict, refreshStockAfterConflict, stockConflicts, stockProblemsOf, useStockConflicts } from '@/features/cart/stock-conflicts';
 import { useWishlist } from '@/features/wishlist/wishlist';
 import { ApiError, errorMessage } from '@/lib/api';
 import { conditionLabels } from '@/lib/catalog';
 import { cn } from '@/lib/cn';
 import { config } from '@/lib/config';
 import { formatDate, formatPrice } from '@/lib/format';
-import { useProduct } from '@/lib/queries';
+import { qk, useProduct } from '@/lib/queries';
+import type { ProductDetail } from '@/lib/types';
 import { convertSize, fmtSize, usToEu } from '@/lib/sizes';
 import { galleryImages } from '@/lib/sneaker-art';
 import { Gallery } from './Gallery';
@@ -33,6 +36,8 @@ export function ProductPage() {
   const [system, setSystem] = useSizeSystem();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const add = useAddToCart();
+  const qc = useQueryClient();
+  const conflicts = useStockConflicts();
   const { open } = useUi();
   const wishlist = useWishlist();
   const p = product.data;
@@ -134,7 +139,7 @@ export function ProductPage() {
           </div>
 
           <div className="mt-6">
-            <SizeSelector variants={p.variants} retailCents={p.basePriceCents} selectedId={selectedId} onSelect={(id) => (setSelectedId(id), add.reset())} system={system} onSystem={setSystem} savedSizes={savedSizes} />
+            <SizeSelector variants={p.variants} retailCents={p.basePriceCents} selectedId={selectedId} onSelect={(id) => (setSelectedId(id), add.reset())} system={system} onSystem={setSystem} savedSizes={savedSizes} flaggedIds={conflicts} />
           </div>
 
           <div className="mt-4 min-h-[44px] border border-line bg-surface px-4 py-2.5 font-mono text-xs" aria-live="polite">
@@ -159,7 +164,25 @@ export function ProductPage() {
               className="flex-1"
               disabled={!selected || allSoldOut}
               loading={add.isPending}
-              onClick={() => selected && add.mutate({ variantId: selected.id }, { onSuccess: () => open('cart') })}
+              onClick={() =>
+                selected &&
+                add.mutate(
+                  { variantId: selected.id },
+                  {
+                    onSuccess: () => {
+                      stockConflicts.clear([selected.id]);
+                      open('cart');
+                    },
+                    // Lost a race for this size: reload live stock so the grid shows what is left.
+                    onError: async (e) => {
+                      if (!isStockConflict(e)) return;
+                      await refreshStockAfterConflict(qc, stockProblemsOf(e, selected.id), [p.slug]);
+                      const fresh = qc.getQueryData<ProductDetail>(qk.product(p.slug));
+                      if (!fresh?.variants.find((v) => v.id === selected.id)?.inStock) setSelectedId(null);
+                    },
+                  },
+                )
+              }
             >
               {allSoldOut ? 'Sold out' : selected ? `Add to cart · ${formatPrice(selected.priceCents)}` : 'Select a size'}
             </Button>

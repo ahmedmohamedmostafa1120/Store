@@ -13,7 +13,7 @@ const optionalString = z
 const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   HOST: z.string().default('0.0.0.0'),
-  PORT: z.coerce.number().int().positive().default(3000),
+  PORT: z.coerce.number().int().positive().default(4000),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   TRUST_PROXY: bool.default(false),
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
@@ -39,6 +39,9 @@ const EnvSchema = z.object({
   PRODUCT_CACHE_TTL_SECONDS: z.coerce.number().int().positive().default(300),
 
   RATE_LIMIT_AUTH_PER_MIN: z.coerce.number().int().positive().default(5),
+  // Session upkeep (refresh, me, logout) gets its own, larger bucket so silent refresh in several
+  // tabs can never lock a shopper out of logging in, and vice versa.
+  RATE_LIMIT_AUTH_SESSION_PER_MIN: z.coerce.number().int().positive().default(60),
   RATE_LIMIT_ORDERS_PER_MIN: z.coerce.number().int().positive().default(10),
   RATE_LIMIT_PRODUCTS_PER_MIN: z.coerce.number().int().positive().default(120),
 

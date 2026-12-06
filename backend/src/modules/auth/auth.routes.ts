@@ -16,7 +16,8 @@ function setRefreshCookie(reply: FastifyReply, token: string, expiresAt: Date) {
   reply.setCookie(REFRESH_COOKIE, token, {
     httpOnly: true,
     secure: isProd,
-    // The SPA on localhost:5173 and the API on localhost:3000 are same-site, so Strict works.
+    // The SPA on localhost:5173 and the API on localhost:4000 are same-site (ports do not count), so Strict works.
+    // Through the Vite dev proxy the cookie is first-party to localhost:5173 anyway.
     sameSite: 'strict',
     path: REFRESH_COOKIE_PATH,
     expires: expiresAt,
@@ -38,16 +39,22 @@ async function startSession(req: FastifyRequest, reply: FastifyReply, user: auth
 }
 
 export const authRoutes: FastifyPluginAsyncZod = async (app) => {
-  // All /auth/* routes share one per-IP bucket.
-  app.addHook('onRequest', rateLimit(rateLimitTiers.auth));
+  // Login and register share the small per-IP credential bucket. Refresh, me and logout use a
+  // separate, larger session bucket: a SPA refreshes silently (often from several tabs), and that
+  // must not lock the shopper out of logging in.
+  const credentialLimit = rateLimit(rateLimitTiers.auth);
+  const sessionLimit = rateLimit(rateLimitTiers.authSession);
 
   app.post(
     '/register',
     {
+      onRequest: credentialLimit,
       schema: {
         tags: ['Auth'],
         summary: 'Create a customer account',
-        description: 'Returns an access token and sets an HTTP-only `refresh_token` cookie. Any guest cart is merged into the new account.',
+        description:
+          'Returns an access token and sets an HTTP-only `refresh_token` cookie. Any guest cart is merged into the new account ' +
+          '(clients may also call `POST /api/cart/merge` afterwards; it is idempotent).',
         body: registerBody,
         response: { 201: authResponse, ...pick(400, 409, 429) },
       },
@@ -61,6 +68,7 @@ export const authRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/login',
     {
+      onRequest: credentialLimit,
       schema: {
         tags: ['Auth'],
         summary: 'Log in with email and password',
@@ -77,6 +85,7 @@ export const authRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/refresh',
     {
+      onRequest: sessionLimit,
       schema: {
         tags: ['Auth'],
         summary: 'Exchange the refresh cookie for a new access token',
@@ -101,7 +110,7 @@ export const authRoutes: FastifyPluginAsyncZod = async (app) => {
 
   app.post(
     '/logout',
-    { schema: { tags: ['Auth'], summary: 'Revoke the refresh token and clear the cookie', response: { 204: z.void(), ...pick(429) } } },
+    { onRequest: sessionLimit, schema: { tags: ['Auth'], summary: 'Revoke the refresh token and clear the cookie', response: { 204: z.void(), ...pick(429) } } },
     async (req, reply) => {
       const presented = req.cookies[REFRESH_COOKIE];
       if (presented) await auth.revokeRefreshToken(presented);
@@ -113,7 +122,7 @@ export const authRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get(
     '/me',
     {
-      onRequest: [authenticate],
+      onRequest: [sessionLimit, authenticate],
       schema: {
         tags: ['Auth'],
         summary: 'Get the current user',
