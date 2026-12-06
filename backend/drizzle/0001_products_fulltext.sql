@@ -1,0 +1,3 @@
+-- drizzle-kit does not model FULLTEXT indexes, so this one is maintained by hand.
+-- Powers MATCH(title, brand, sku) AGAINST(...) on GET /api/products?q=...
+CREATE FULLTEXT INDEX `products_search_ft` ON `products` (`title`, `brand`, `sku`);
