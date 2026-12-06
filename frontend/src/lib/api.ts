@@ -1,140 +1,58 @@
 /**
  * API entry point. Components call `api.*` and never care where data comes from:
  *
- * - `VITE_API_URL` unset (or `VITE_USE_MOCKS=true`): the in-browser mock layer in ./mock.
- * - `VITE_API_URL` set: the /backend Fastify REST API under `${VITE_API_URL}/api`.
- *   If the server can't be reached at startup, the app falls back to mock data for the
- *   session and says so in a banner, instead of rendering a broken store.
+ * - Default (local dev): the live /backend REST API through ./api-client. `VITE_API_URL=/api`
+ *   goes through Vite's proxy to http://localhost:4000; an absolute origin goes direct via CORS.
+ * - `VITE_USE_MOCKS=true`, or no `VITE_API_URL` at all: the in-browser demo layer in ./mock.
  *
- * Auth follows the backend: a short-lived Bearer access token kept in memory, plus an
- * HTTP-only `refresh_token` cookie (path /api/auth) used to restore and rotate sessions.
- * Guest carts ride on the backend's signed `guest_session_id` cookie, so every request
- * is sent with `credentials: 'include'`.
+ * There is no silent fallback to demo data: if the API can't be reached, live screens show
+ * their error states and a banner says the backend is down, so a broken integration is visible.
  */
-import { ApiError, isNetworkError, type CheckoutInput, type StoreApi } from './api-contract';
+import type { Cart, CatalogFacets, CheckoutBody, CheckoutResult, Order, OrderList, ProductDetail, ProductList, ProductQuery, User, AuthResult } from '@/types/api';
+import { ApiError, apiClient, isNetworkError, pingHealth, refreshSession, session } from './api-client';
+import type { CheckoutInput, StoreApi } from './api-contract';
 import { config } from './config';
 import { mockApi } from './mock/server';
-import type { AuthResult, Cart, CatalogFacets, CheckoutResult, Order, OrderList, ProductDetail, ProductList, ProductQuery, User } from './types';
 
-export { ApiError, isNetworkError } from './api-contract';
+export { ApiError, isNetworkError, session } from './api-client';
 export type { CheckoutInput, StoreApi } from './api-contract';
 
-// ---------------------------------------------------------------------------
-// HTTP client for the real backend
-// ---------------------------------------------------------------------------
-
-let accessToken: string | null = null;
-let refreshing: Promise<boolean> | null = null;
-
 /**
- * The refresh cookie is HTTP-only, so JS can't tell whether one exists. This flag lets
- * first-time visitors skip a guaranteed-401 refresh call. That matters because every
- * /auth/* route shares one small per-IP rate-limit bucket on the backend.
+ * Set while a guest has put something in a server-side cart. The cart itself is keyed by the
+ * backend's signed, HTTP-only `guest_session_id` cookie (30 days), which JS can't read; this flag
+ * tells the app a merge is worth calling when a session is restored rather than started.
  */
-const SESSION_HINT = 'auth:hint';
-const hint = {
-  get: () => {
+const GUEST_CART = 'cart:guest';
+const guestCart = {
+  mark: () => {
+    if (session.accessToken) return;
     try {
-      return localStorage.getItem(SESSION_HINT) === '1';
+      localStorage.setItem(GUEST_CART, '1');
+    } catch {
+      /* storage unavailable */
+    }
+  },
+  pending: () => {
+    try {
+      return localStorage.getItem(GUEST_CART) === '1';
     } catch {
       return false;
     }
   },
-  set: (on: boolean) => {
+  clear: () => {
     try {
-      if (on) localStorage.setItem(SESSION_HINT, '1');
-      else localStorage.removeItem(SESSION_HINT);
+      localStorage.removeItem(GUEST_CART);
     } catch {
       /* storage unavailable */
     }
   },
 };
 
-/** Read the user from the access token's claims ({ sub, email, role }) instead of spending an extra /auth/me call. */
-function userFromToken(token: string): User | null {
-  try {
-    const payload = JSON.parse(atob(token.split('.')[1]!.replace(/-/g, '+').replace(/_/g, '/'))) as { sub?: string; email?: string; role?: User['role']; iat?: number };
-    if (!payload.sub || !payload.email) return null;
-    return { id: payload.sub, email: payload.email, role: payload.role ?? 'customer', createdAt: payload.iat ? new Date(payload.iat * 1000).toISOString() : '' };
-  } catch {
-    return null;
-  }
-}
-
-type RequestOptions = {
-  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
-  body?: unknown;
-  query?: Record<string, string | number | boolean | undefined | (string | number)[]>;
-  headers?: Record<string, string>;
-  /** Retry once after refreshing the access token on 401. Defaults to true. */
-  retryAuth?: boolean;
-  signal?: AbortSignal;
-};
-
-function buildUrl(path: string, query?: RequestOptions['query']) {
-  const url = new URL(`${config.apiUrl}/api${path}`);
-  for (const [k, v] of Object.entries(query ?? {})) {
-    if (v === undefined || v === '' || (Array.isArray(v) && v.length === 0)) continue;
-    url.searchParams.set(k, Array.isArray(v) ? v.join(',') : String(v));
-  }
-  return url.toString();
-}
-
-async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json', ...opts.headers };
-  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
-  if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
-
-  const res = await fetch(buildUrl(path, opts.query), {
-    method: opts.method ?? 'GET',
-    headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    credentials: 'include',
-    signal: opts.signal,
-  });
-
-  if (res.status === 401 && opts.retryAuth !== false && accessToken !== null) {
-    if (await refreshAccessToken()) return request<T>(path, { ...opts, retryAuth: false });
-  }
-  if (res.status === 204) return undefined as T;
-
-  const text = await res.text();
-  const data = text ? safeJson(text) : null;
-  if (!res.ok) throw ApiError.fromBody(res.status, data as never);
-  return data as T;
-}
-
-function safeJson(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
-
-/** One refresh at a time, shared by every request that got a 401. */
-function refreshAccessToken(): Promise<boolean> {
-  refreshing ??= request<{ accessToken: string }>('/auth/refresh', { method: 'POST', retryAuth: false })
-    .then((r) => {
-      accessToken = r.accessToken;
-      hint.set(true);
-      return true;
-    })
-    .catch((e) => {
-      accessToken = null;
-      // Only forget the session when the server rejected it, not on a network blip or rate limit.
-      if (e instanceof ApiError && e.status === 401) hint.set(false);
-      return false;
-    })
-    .finally(() => {
-      refreshing = null;
-    });
-  return refreshing;
-}
+const { get, post, patch } = apiClient;
 
 const httpApi: StoreApi = {
   listProducts: (q: ProductQuery) =>
-    request<ProductList>('/products', {
+    get<ProductList>('/products', {
       query: {
         page: q.page,
         pageSize: q.pageSize,
@@ -146,77 +64,93 @@ const httpApi: StoreApi = {
         inStock: q.inStock === undefined ? undefined : String(q.inStock),
         sort: q.sort,
       },
+      auth: 'none',
     }),
-  getFilters: () => request<CatalogFacets>('/products/filters'),
-  getProduct: (idOrSlug) => request<ProductDetail>(`/products/${encodeURIComponent(idOrSlug)}`),
+  // The catalog is public: these never wait for a session refresh.
+  getFilters: () => get<CatalogFacets>('/products/filters', { auth: 'none' }),
+  getProduct: (idOrSlug) => get<ProductDetail>(`/products/${encodeURIComponent(idOrSlug)}`, { auth: 'none' }),
 
-  getCart: () => request<Cart>('/cart'),
-  addToCart: (variantId, quantity = 1) => request<Cart>('/cart/items', { method: 'POST', body: { variantId, quantity } }),
-  updateCartItem: (itemId, quantity) => request<Cart>(`/cart/items/${itemId}`, { method: 'PATCH', body: { quantity } }),
-  removeCartItem: (itemId) => request<Cart>(`/cart/items/${itemId}`, { method: 'DELETE' }),
-  clearCart: () => request<void>('/cart', { method: 'DELETE' }),
+  getCart: () => get<Cart>('/cart'),
+  async addToCart(variantId, quantity = 1) {
+    const cart = await post<Cart>('/cart/items', { variantId, quantity });
+    guestCart.mark();
+    return cart;
+  },
+  updateCartItem: (itemId, quantity) => patch<Cart>(`/cart/items/${itemId}`, { quantity }),
+  removeCartItem: (itemId) => apiClient.delete<Cart>(`/cart/items/${itemId}`),
+  clearCart: () => apiClient.delete<void>('/cart'),
+  async mergeCart() {
+    const cart = await post<Cart>('/cart/merge');
+    guestCart.clear();
+    return cart;
+  },
 
   async register(email, password) {
-    const r = await request<AuthResult>('/auth/register', { method: 'POST', body: { email, password }, retryAuth: false });
-    accessToken = r.accessToken;
-    hint.set(true);
+    const r = await post<AuthResult>('/auth/register', { email, password }, { auth: 'none' });
+    session.start(r.accessToken);
     return r;
   },
   async login(email, password) {
-    const r = await request<AuthResult>('/auth/login', { method: 'POST', body: { email, password }, retryAuth: false });
-    accessToken = r.accessToken;
-    hint.set(true);
+    const r = await post<AuthResult>('/auth/login', { email, password }, { auth: 'none' });
+    session.start(r.accessToken);
     return r;
   },
   async logout() {
     try {
-      await request<void>('/auth/logout', { method: 'POST', retryAuth: false });
+      await post<void>('/auth/logout', undefined, { auth: 'none' });
     } finally {
-      accessToken = null;
-      hint.set(false);
+      session.end();
     }
   },
-  async restoreSession() {
-    if (!accessToken) {
-      if (!hint.get() || !(await refreshAccessToken())) return null;
+  async restoreSession(): Promise<User | null> {
+    if (!session.accessToken) {
+      if (!session.mayHaveRefreshCookie() || !(await refreshSession())) return null;
     }
-    const fromToken = accessToken ? userFromToken(accessToken) : null;
+    // A guest cart built while signed out (e.g. after the access token was lost) joins the account.
+    if (guestCart.pending()) await httpApi.mergeCart().catch(() => undefined);
+    const fromToken = session.user();
     if (fromToken) return fromToken;
     try {
-      return await request<User>('/auth/me');
+      return await get<User>('/auth/me');
     } catch {
       return null;
     }
   },
 
   checkout: (input: CheckoutInput, idempotencyKey: string) =>
-    request<CheckoutResult>('/checkout', { method: 'POST', body: input, headers: { 'Idempotency-Key': idempotencyKey } }),
-  listOrders: (params = {}) => request<OrderList>('/orders', { query: params }),
-  getOrder: (id) => request<Order>(`/orders/${id}`),
-  cancelOrder: (id) => request<Order>(`/orders/${id}/cancel`, { method: 'POST' }),
+    post<CheckoutResult>('/checkout', input satisfies CheckoutBody, { headers: { 'Idempotency-Key': idempotencyKey } }),
+  listOrders: (params = {}) => get<OrderList>('/orders', { query: params }),
+  getOrder: (id) => get<Order>(`/orders/${id}`),
+  cancelOrder: (id) => post<Order>(`/orders/${id}/cancel`),
 };
 
 // ---------------------------------------------------------------------------
 // Mode selection
 // ---------------------------------------------------------------------------
 
-export type ApiMode = { kind: 'api' | 'mock'; reason: 'configured' | 'no-api-url' | 'forced' | 'unreachable'; apiUrl: string };
+export type ApiMode = {
+  kind: 'api' | 'mock';
+  reason: 'configured' | 'no-api-url' | 'forced';
+  /** Backend origin, or '' for same-origin through the dev proxy. */
+  apiUrl: string;
+  /** API mode only: whether GET /health answered at startup. */
+  reachable: boolean;
+};
 
 let modePromise: Promise<ApiMode> | null = null;
 
 async function probe(): Promise<ApiMode> {
-  if (config.forceMocks) return { kind: 'mock', reason: 'forced', apiUrl: config.apiUrl };
-  if (!config.apiUrl) return { kind: 'mock', reason: 'no-api-url', apiUrl: '' };
+  if (config.useMocks) return { kind: 'mock', reason: config.apiConfigured ? 'forced' : 'no-api-url', apiUrl: config.apiUrl, reachable: false };
   try {
-    // /health answers 503 when a dependency is degraded; any HTTP answer means the server is there.
-    await fetch(`${config.apiUrl}/health`, { signal: AbortSignal.timeout(3500) });
-    return { kind: 'api', reason: 'configured', apiUrl: config.apiUrl };
+    const res = await pingHealth();
+    // Through the Vite proxy a stopped backend shows up as a 5xx without our JSON body.
+    const reachable = res.ok || (res.status === 503 && (res.headers.get('content-type') ?? '').includes('json'));
+    if (!reachable) console.warn(`[api] ${config.apiUrl || 'the dev proxy'} answered /health with ${res.status}; is the backend running on :4000?`);
+    return { kind: 'api', reason: 'configured', apiUrl: config.apiUrl, reachable };
   } catch (e) {
-    if (isNetworkError(e)) {
-      console.warn(`[api] ${config.apiUrl} is unreachable; using mock data for this session.`);
-      return { kind: 'mock', reason: 'unreachable', apiUrl: config.apiUrl };
-    }
-    throw e;
+    if (!isNetworkError(e)) throw e;
+    console.warn(`[api] ${config.apiUrl || 'the dev proxy'} is unreachable; is the backend running on :4000?`);
+    return { kind: 'api', reason: 'configured', apiUrl: config.apiUrl, reachable: false };
   }
 }
 
@@ -226,7 +160,7 @@ export function getApiMode(): Promise<ApiMode> {
 }
 
 async function impl(): Promise<StoreApi> {
-  return (await getApiMode()).kind === 'api' ? httpApi : mockApi;
+  return config.useMocks ? mockApi : httpApi;
 }
 
 /** The app's API. Each call resolves the data source once, then delegates. */

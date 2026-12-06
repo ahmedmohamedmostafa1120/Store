@@ -13,13 +13,13 @@ docker compose up -d          # MySQL 8.0 + Redis only
 npm install
 npm run db:migrate            # apply migrations in ./drizzle
 npm run db:seed               # 15 sneakers (153 sizes) + admin account
-npm run dev                   # http://localhost:3000
+npm run dev                   # http://localhost:4000
 ```
 
-- Swagger UI: http://localhost:3000/docs. OpenAPI 3.1 JSON: http://localhost:3000/docs/json
-- Health: http://localhost:3000/health (runs MySQL `SELECT 1` and Redis `PING`, returns 503 if either is down)
+- Swagger UI: http://localhost:4000/docs. OpenAPI 3.1 JSON: http://localhost:4000/docs/json
+- Health: http://localhost:4000/health (runs MySQL `SELECT 1` and Redis `PING`, returns 503 if either is down)
 - Seeded admin: `admin@sneakers.local` / `Admin123!ChangeMe` (change via `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD`)
-- `npm run smoke` runs an end-to-end check against the running API: catalog, cart, auth, concurrent checkout, webhooks, rate limits. It uses up your IP's 5/min auth allowance, so wait a minute before running it again.
+- `npm run smoke` runs an end-to-end check against the running API: catalog, cart, auth, concurrent checkout, webhooks, rate limits. It uses up your IP's 5/min login/register allowance, so wait a minute before running it again.
 
 | Script | What it does |
 | --- | --- |
@@ -68,6 +68,7 @@ All routes live under `/api` except `/health` and `/docs`. Errors always have th
 | `GET /api/products/:idOrSlug` | public | Sizes with live availability |
 | `POST/PATCH /api/products...` | admin | Create/update products and sizes (invalidates the cache) |
 | `GET/POST/PATCH/DELETE /api/cart...` | bearer or guest cookie | Guest carts merge into the account at login |
+| `POST /api/cart/merge` | bearer | Folds the signed `guest_session_id` cart into the account and returns the merged cart. Idempotent; the SPA calls it right after login/register |
 | `POST /api/checkout` | bearer | Requires `Idempotency-Key`. Reserves stock and returns the order and payment info |
 | `GET /api/orders`, `GET /api/orders/:id` | bearer | Customers see their own orders, admins see all |
 | `POST /api/orders/:id/cancel` | bearer | Pending orders only. Releases the reservation |
@@ -89,19 +90,19 @@ Query arrays accept `?brands=Nike,Jordan` or `?brands=Nike&brands=Jordan`. Price
 **Local dev test mode.** Leave `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` empty. Checkout then returns a mock `pi_dev_…` id and a `devInstructions` string, and the webhook accepts unsigned JSON. To mark an order paid:
 
 ```bash
-curl -X POST localhost:3000/api/webhooks/stripe -H 'content-type: application/json' -d '{
+curl -X POST localhost:4000/api/webhooks/stripe -H 'content-type: application/json' -d '{
   "id": "evt_local_1", "type": "payment_intent.succeeded",
   "data": { "object": { "id": "pi_dev_...", "amount_received": 19500, "currency": "usd",
                         "metadata": { "orderId": "<order id>" } } } }'
 ```
 
-Dev mode refuses to start with `NODE_ENV=production`. To test real signatures locally, use `stripe listen --forward-to localhost:3000/api/webhooks/stripe` and put the printed `whsec_…` in `.env`.
+Dev mode refuses to start with `NODE_ENV=production`. To test real signatures locally, use `stripe listen --forward-to localhost:4000/api/webhooks/stripe` and put the printed `whsec_…` in `.env`.
 
 **Catalog cache.** Listing, filter and detail responses are cached in Redis under keys that include a catalog version number. Any stock or price change bumps the version (one `INCR`), which invalidates every cached page at once. That includes admin edits, checkout reservations, payments, cancellations and the sweeper. The `x-cache: HIT|MISS` header shows what happened. If Redis is unavailable, requests are served from MySQL.
 
 **Search.** For queries of 3+ characters, `MATCH(title, brand, sku) AGAINST(... IN BOOLEAN MODE)` runs with each word required and prefix-matched, and results sort by relevance. Shorter queries use `LIKE` with escaped wildcards. docker-compose sets `innodb_ft_min_token_size=2` so tokens like "OG" are indexed.
 
-**Rate limits (Redis, fixed 1-minute window).** Each tier has one shared bucket. `/api/auth/*` allows 5/min per IP. `/api/checkout` and `/api/orders` allow 10/min per user each. `/api/products` allows 120/min per IP. Responses carry `x-ratelimit-*` headers, and requests over the limit get `429 RATE_LIMITED` with `retry-after`. If Redis is down the limiter lets requests through. Limits are configurable in `.env`. Set `TRUST_PROXY=true` behind a reverse proxy so the real client IP is used.
+**Rate limits (Redis, fixed 1-minute window).** Each tier has one shared bucket. `/api/auth/login` and `/register` share 5/min per IP. `/api/auth/refresh`, `/me` and `/logout` share a separate 60/min per IP (`RATE_LIMIT_AUTH_SESSION_PER_MIN`), so silent refresh in the SPA, even from several tabs, never uses up the login allowance. `/api/checkout` and `/api/orders` allow 10/min per user each. `/api/products` allows 120/min per IP. Responses carry `x-ratelimit-*` headers, and requests over the limit get `429 RATE_LIMITED` with `retry-after`. If Redis is down the limiter lets requests through. Limits are configurable in `.env`. Set `TRUST_PROXY=true` behind a reverse proxy so the real client IP is used.
 
 **Security.** Passwords are hashed with Argon2id (19 MiB, t=2). Refresh tokens are opaque, stored as SHA-256 hashes, rotated on use, and sent in an `HttpOnly; SameSite=Strict` cookie scoped to `/api/auth`. Guest carts use a signed cookie. Helmet sets security headers, and CORS allows only `CORS_ORIGIN` (default `http://localhost:5173`) with credentials. Zod validates every body, query, params and header.
 

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
+import { AppError } from '../../shared/errors.js';
 import { optionalAuth } from '../../shared/middleware/auth.js';
 import { pick } from '../../shared/schemas.js';
 import { addItemBody, cartSchema, itemParams, updateItemBody } from './cart.schemas.js';
@@ -68,6 +69,31 @@ export const cartRoutes: FastifyPluginAsyncZod = async (app) => {
       const owner = cart.resolveOwner(req, reply, false);
       if (!owner) return reply.status(404).send({ code: 'NOT_FOUND', message: 'Cart item not found', requestId: req.id });
       return cart.removeItem(owner, req.params.itemId);
+    },
+  );
+
+  app.post(
+    '/merge',
+    {
+      schema: {
+        tags: ['Cart'],
+        summary: "Merge the guest cart into the logged-in user's cart",
+        description:
+          'Call right after login or register (or after a session is restored) with the Bearer token. Folds the cart of the ' +
+          'signed `guest_session_id` cookie into the account (quantities summed, capped at 10 per size), clears the guest ' +
+          'cookie, and returns the merged cart. Idempotent: without a guest cart it just returns the account cart.',
+        security: [{ bearerAuth: [] }],
+        response: { 200: cartSchema, ...pick(401) },
+      },
+    },
+    async (req, reply) => {
+      if (!req.authUser) throw AppError.unauthorized();
+      const guest = cart.readGuestSession(req);
+      if (guest) {
+        await cart.mergeGuestCart(guest, req.authUser.sub);
+        cart.clearGuestSession(reply);
+      }
+      return cart.getCartView(await cart.findCartId({ userId: req.authUser.sub }));
     },
   );
 

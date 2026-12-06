@@ -11,10 +11,12 @@ type Props = {
   system: SizeSystem;
   onSystem: (s: SizeSystem) => void;
   savedSizes: number[];
+  /** Variants that just lost a stock race (409): outlined in red with a "just sold" note. */
+  flaggedIds?: ReadonlyMap<string, unknown>;
 };
 
 /** Size grid with live price and stock per size; US/UK/EU/CM switch. */
-export function SizeSelector({ variants, retailCents, selectedId, onSelect, system, onSystem, savedSizes }: Props) {
+export function SizeSelector({ variants, retailCents, selectedId, onSelect, system, onSystem, savedSizes, flaggedIds }: Props) {
   const sorted = [...variants].sort((a, b) => a.sizeUs - b.sizeUs);
   const hasPriceSpread = new Set(sorted.filter((v) => v.inStock).map((v) => v.priceCents)).size > 1;
 
@@ -44,6 +46,7 @@ export function SizeSelector({ variants, retailCents, selectedId, onSelect, syst
           const low = v.inStock && v.availableQuantity <= 2;
           const under = v.inStock && v.priceCents < retailCents;
           const mine = savedSizes.includes(v.sizeUs);
+          const flagged = flaggedIds?.has(v.id) ?? false;
           return (
             <button
               key={v.id}
@@ -52,11 +55,13 @@ export function SizeSelector({ variants, retailCents, selectedId, onSelect, syst
               aria-checked={selected}
               disabled={!v.inStock}
               onClick={() => onSelect(v.id)}
-              aria-label={`${system} ${convertSize(v.sizeUs, system, v.sizeEu)}, ${v.inStock ? `${formatPrice(v.priceCents)}${low ? `, only ${v.availableQuantity} left` : ''}` : 'sold out'}`}
+              aria-label={`${system} ${convertSize(v.sizeUs, system, v.sizeEu)}, ${v.inStock ? `${formatPrice(v.priceCents)}${low ? `, only ${v.availableQuantity} left` : ''}` : flagged ? 'just sold out' : 'sold out'}`}
               className={cn(
                 'relative flex h-16 flex-col items-center justify-center border transition-colors',
                 selected ? 'border-ink bg-ink text-white' : 'border-line bg-surface hover:border-ink',
                 !v.inStock && 'cursor-not-allowed bg-paper text-line-strong hover:border-line',
+                flagged && 'border-2 border-accent',
+                flagged && !v.inStock && 'bg-accent/5 text-accent/60 hover:border-accent',
               )}
             >
               <span className={cn('font-mono text-sm font-medium', !v.inStock && 'line-through')}>{convertSize(v.sizeUs, system, v.sizeEu)}</span>

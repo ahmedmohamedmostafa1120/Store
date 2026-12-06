@@ -1,15 +1,15 @@
 /**
  * End-to-end smoke test against a running API (`npm run dev`, freshly seeded DB, Stripe keys unset).
- *   npm run smoke            # BASE_URL defaults to http://localhost:3000
+ *   npm run smoke            # BASE_URL defaults to http://localhost:4000
  *
  * Covers: health, catalog filters/search/cache, guest cart + merge on register, refresh-token
  * rotation and reuse detection, concurrent checkout for the last pair (no oversell), idempotency
  * replay/conflict, dev-mode payment webhook + dedupe, cancellation, admin status flow, and the
- * /auth rate limit. Note: it consumes the 5/min auth allowance for your IP.
+ * /auth rate limits. Note: it uses up the 5/min login/register allowance for your IP.
  */
 import { randomUUID } from 'node:crypto';
 
-const BASE = process.env.BASE_URL ?? 'http://localhost:3000';
+const BASE = process.env.BASE_URL ?? 'http://localhost:4000';
 const ADMIN_EMAIL = process.env.SEED_ADMIN_EMAIL ?? 'admin@sneakers.local';
 const ADMIN_PASSWORD = process.env.SEED_ADMIN_PASSWORD ?? 'Admin123!ChangeMe';
 
@@ -193,11 +193,21 @@ async function main() {
   const invalid = await call('PATCH', `/api/orders/${order.id}/status`, { token: adminToken, body: { status: 'authenticating' } });
   check(invalid.status === 409, 'invalid transition rejected');
 
-  console.log('\nrate limiting (/auth: 5/min per IP)');
+  console.log('\nmerge endpoint + rate limiting');
+  const mergeNoGuest = await call('POST', '/api/cart/merge', { token });
+  check(mergeNoGuest.status === 200 && Array.isArray(mergeNoGuest.body.items), 'POST /cart/merge without a guest cart returns the account cart', mergeNoGuest.body);
+  const mergeAnon = await call('POST', '/api/cart/merge');
+  check(mergeAnon.status === 401, 'POST /cart/merge requires a Bearer token');
   const me = await call('GET', '/api/auth/me', { token });
-  check(me.status === 200 || me.status === 429, 'auth/me');
-  const limited = await call('POST', '/api/auth/login', { body: { email, password: 'wrong-password1' } });
-  check(limited.status === 429 && limited.body.code === 'RATE_LIMITED' && limited.headers.get('retry-after'), '6th auth request in a minute -> 429', limited.body);
+  check(me.status === 200 && me.headers.get('x-ratelimit-limit') !== '5', 'auth/me uses the session bucket, not the login bucket', me.headers.get('x-ratelimit-limit'));
+  // register + admin login used 2 of the 5/min credential allowance; keep failing logins until the limiter answers.
+  let limited = await call('POST', '/api/auth/login', { body: { email, password: 'wrong-password1' } });
+  for (let i = 0; i < 6 && limited.status !== 429; i++) {
+    limited = await call('POST', '/api/auth/login', { body: { email, password: 'wrong-password1' } });
+  }
+  check(limited.status === 429 && limited.body.code === 'RATE_LIMITED' && limited.headers.get('retry-after'), 'login/register over 5/min -> 429', limited.body);
+  const refreshAfterLimit = await call('POST', '/api/auth/refresh', { cookie: cookieValue(admin, 'refresh_token') });
+  check(refreshAfterLimit.status === 200, 'refresh still works while the login bucket is exhausted', refreshAfterLimit.body);
 
   console.log(failures ? `\n${failures} check(s) failed` : '\nAll checks passed');
   process.exit(failures ? 1 : 0);

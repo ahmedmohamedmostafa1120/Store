@@ -16,6 +16,7 @@ import { CartLineItem } from '@/features/cart/CartLineItem';
 import { FreeShippingBar } from '@/features/cart/FreeShippingBar';
 import { OrderTotals, useTotals } from '@/features/cart/OrderTotals';
 import { PromoCode } from '@/features/cart/PromoCode';
+import { isStockConflict, refreshStockAfterConflict, stockConflicts, stockProblemsOf, useStockConflicts } from '@/features/cart/stock-conflicts';
 import { useAppliedPromo } from '@/features/cart/promo';
 import { api, ApiError } from '@/lib/api';
 import { cn } from '@/lib/cn';
@@ -24,6 +25,7 @@ import { qk, useApiMode } from '@/lib/queries';
 import { fmtSize } from '@/lib/sizes';
 import type { CheckoutResult, ShippingAddress } from '@/lib/types';
 import { countries, usStates } from './regions';
+import { StockConflictPanel } from './StockConflictPanel';
 import { fieldErrors, formatCardNumber, formatExpiry, paymentSchema, shippingSchema, type PaymentForm, type ShippingForm } from './schemas';
 
 const STEPS = ['Shipping', 'Payment', 'Review'] as const;
@@ -163,6 +165,7 @@ function CheckoutFlow({ onDone }: { onDone: (r: Placed) => void }) {
   const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
   const [placing, setPlacing] = useState(false);
   const [placeError, setPlaceError] = useState<unknown>(null);
+  const conflicts = useStockConflicts();
   const cart = useCart();
   const qc = useQueryClient();
   const [, setPromo] = useAppliedPromo();
@@ -216,11 +219,18 @@ function CheckoutFlow({ onDone }: { onDone: (r: Placed) => void }) {
       qc.invalidateQueries({ queryKey: qk.orders });
       qc.invalidateQueries({ queryKey: ['products'] });
       setIdempotencyKey(crypto.randomUUID());
+      stockConflicts.clear();
       onDone(placed);
       window.scrollTo({ top: 0 });
     } catch (err) {
-      setPlaceError(err);
-      // Stock changed or the cart moved: show the server's current view.
+      if (isStockConflict(err)) {
+        // Lost a race for the last pair(s): refetch live stock, then show what changed.
+        await refreshStockAfterConflict(qc, stockProblemsOf(err));
+        setPlaceError(null);
+      } else {
+        setPlaceError(err);
+      }
+      // The cart is about to change, so the next attempt is a new checkout with a new key.
       if (err instanceof ApiError && (err.status === 409 || err.code === 'CART_EMPTY')) {
         qc.invalidateQueries({ queryKey: qk.cart });
         setIdempotencyKey(crypto.randomUUID());
@@ -355,18 +365,25 @@ function CheckoutFlow({ onDone }: { onDone: (r: Placed) => void }) {
             </div>
             <ul className="divide-y divide-line border border-line bg-surface">
               {cart.data?.items.map((l) => (
-                <li key={l.id} className="flex items-center justify-between gap-4 px-4 py-3 text-sm">
+                <li key={l.id} className={cn('flex items-center justify-between gap-4 px-4 py-3 text-sm', (!l.isAvailable || conflicts.has(l.variantId)) && 'bg-accent/5 shadow-[inset_3px_0_0_var(--color-accent)]')}>
                   <span className="min-w-0">
                     <span className="block truncate font-medium">{l.title}</span>
-                    <span className="font-mono text-[11px] text-muted">
+                    <span className={cn('font-mono text-[11px]', l.isAvailable ? 'text-muted' : 'font-medium text-accent')}>
                       US {fmtSize(l.sizeUs)} · Qty {l.quantity}
+                      {!l.isAvailable ? (l.availableQuantity === 0 ? ' · sold out' : ` · only ${l.availableQuantity} left`) : null}
                     </span>
                   </span>
                   <span className="shrink-0 font-semibold tabular-nums">{formatPrice(l.lineTotalCents)}</span>
                 </li>
               ))}
             </ul>
-            {placeError ? <ErrorState error={placeError} title={placeError instanceof ApiError && placeError.status === 409 ? 'A size in your cart just changed' : 'Could not place your order'} /> : null}
+            {cart.data ? (
+              <StockConflictPanel
+                problems={[...conflicts.values()].filter((p) => cart.data!.items.some((l) => l.variantId === p.variantId && !l.isAvailable))}
+                lines={cart.data.items}
+              />
+            ) : null}
+            {placeError ? <ErrorState error={placeError} title={placeError instanceof ApiError && placeError.status === 409 ? 'Your order could not be placed as it is' : 'Could not place your order'} /> : null}
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
               <Button variant="primary" size="lg" loading={placing} disabled={blocked} onClick={place} className="sm:min-w-64">
                 Place order
